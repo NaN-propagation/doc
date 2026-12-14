@@ -9,7 +9,7 @@ computational results and propagate it along the same data paths as normal resul
 ensures that independent calculations done in parallel or out of order do not interfere with
 each other during exception handling.
 
-This document examines the advantages and limitations of such an approach. In particular,
+The document [nan_propagation.pdf](nan_propagation.pdf) examines the advantages and limitations of such an approach. In particular,
 it proposes a detailed coding scheme for representing floating-point exceptions and other
 error conditions in NaN payloads that can propagate through a sequence of calculations.
 
