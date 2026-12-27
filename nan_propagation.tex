@@ -1,0 +1,1554 @@
+% compile with LuaLaTeX
+
+%\documentclass[11pt,a4paper,oneside,openright]{report}
+\documentclass[11pt,a4paper,oneside]{article}
+\usepackage[bindingoffset=5mm,left=20mm,right=20mm,top=20mm,bottom=16mm,footskip=6mm]{geometry}
+\usepackage[bookmarksopen=true,bookmarksdepth=2,hidelinks]{hyperref}
+\usepackage[english]{babel}
+\usepackage{listings}
+\usepackage{longtable}
+%\usepackage{ragged2e} 
+%\setlength{\RaggedRightRightskip}{0pt plus 4em}
+
+\usepackage{amsmath}
+\usepackage{color} % Installation of xcolor fails. Have to work with package 'color' instead
+\usepackage[T1]{fontenc} % fix problem with underscore not searchable
+\usepackage{fontspec}
+\setmonofont{Courier New}
+
+\usepackage{graphicx}
+\usepackage[font=small,skip=10pt]{caption}
+
+\setmainfont{Calibri}[Ligatures=NoCommon] %prevent copy-and-paste problem
+\setsansfont{Calibri}
+\renewcommand{\familydefault}{\sfdefault}
+\setcounter{tocdepth}{2}
+
+\usepackage{tocloft}  % adjust TOC format
+\setlength{\cftbeforesecskip}{0.5em}
+
+\hypersetup{
+    colorlinks=false,
+    pdfborderstyle={/S/U/W 1},
+    linkbordercolor={1 1 1} % white
+}
+
+\usepackage[yyyymmdd]{datetime}
+\renewcommand{\dateseparator}{-}
+
+\usepackage{listings}
+\definecolor{darkGreen}{rgb}{0,0.5,0}
+\definecolor{darkMagenta}{rgb}{0.7,0,0.7}
+\lstdefinestyle{CStyle}{
+    commentstyle=\color{darkGreen},
+    keywordstyle=\color{darkMagenta},
+    breaklines=true,
+    keepspaces=true,
+    language=C,
+    xleftmargin=4em
+}
+\newcommand{\vv}{ \vspace{2mm} }        % vertical space
+
+
+
+%\title{Parallel floating-point exception tracking and NaN propagation}
+%\author{Agner Fog\\
+%\date{}
+%\copyright\ 2019-\the\year{} \href{https://creativecommons.org/licenses/by/4.0/} {CC-BY 4.0. Last modified \today} }
+
+\title{Parallel floating-point exception tracking and NaN propagation}
+\date{}
+\author{Agner Fog \\
+\small \textcopyright\ 2019--\the\year{}, \href{https://creativecommons.org/licenses/by/4.0/}{CC-BY 4.0}. Last modified \today.}
+
+
+
+
+
+\begin{document}
+
+
+\maketitle
+
+
+\textbf{Abstract}
+Standard methods for detecting floating-point exceptions and errors rely
+on exception trapping or status flags. These methods make it difficult
+for a program to identify the individual instruction that caused an
+exception. This complicates reliable exception handling and is often an
+obstacle to optimization, parallel execution, and out-of-order
+execution.
+
+A proposed alternative is to associate diagnostic status information
+with individual computational results and propagate it along the same
+data paths as normal results. This can be achieved using either metadata
+tags or NaNs containing diagnostic payloads. This ensures that
+independent calculations done in parallel or out of order do not
+interfere with each other during exception handling.
+
+This document examines the advantages and limitations of such
+approaches. In particular, it proposes a detailed coding scheme for
+representing floating-point exceptions and other error conditions in NaN
+payloads that can propagate through a sequence of calculations.
+
+The document also discusses issues relevant to supporting NaN-based
+exception status propagation in a forthcoming revision of the IEEE 754
+floating-point standard.
+
+
+\tableofcontents
+
+
+\section{Introduction}\label{introduction}
+
+The detection of errors and exceptions in floating-point calculations is
+often problematic because standard exception-handling methods make it
+difficult for a program to identify which instruction caused an
+exception. Few programming languages offer reliable support for
+floating-point exception handling, partly because the triggering
+instruction is hard to identify. The lack of a unique association
+between exceptions in individual instructions and a global status
+register is an obstacle to parallel execution, code reordering, and
+other optimization techniques. This document discusses these problems
+and proposes more efficient alternatives in which exception status is
+attached to the result of a particular instruction and propagated to the
+end result. These alternative methods are intended to provide
+information about the same basic types of exceptions as status flags,
+but localized to individual instructions and propagated to any further calculations
+that depend on them. While status flags can contain only a very limited
+amount of information, the alternative methods may provide more detailed
+diagnostic information.
+
+\subsection{Current standard}\label{current-standard}
+
+The current floating-point standard (IEEE 754) defines five types of conditions
+called exceptions:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  \emph{Invalid operation}, for example 0/0, $\sqrt{-1}$
+  or INF-INF. These operations return NaN (Not a Number) because they
+  have no useful floating-point result.
+\item
+  \emph{Divide by zero}. Division of a nonzero number by zero returns ±
+  INF.
+\item
+  \emph{Overflow}. This occurs if a result exceeds the range of the
+  floating-point format. Typically returns ±~INF.
+\item
+  \emph{Underflow}. This occurs if a result is ``tiny''. The result is
+  the rounded value, usually a subnormal number or zero. The
+  \emph{underflow} flag is raised only if the rounded result is inexact.
+\item
+  \emph{Inexact}. This is signaled if a result cannot be represented
+  exactly in the floating-point format. The rounded result is returned.
+\end{enumerate}
+
+Two common methods of detecting floating-point exceptions are included
+in the current (2019) version of the IEEE 754 floating-point standard:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  Setting a flag in a register containing five flag bits. This register
+  is typically global for the current thread.
+\item
+  Trapping exceptions (software interrupts).
+\end{enumerate}
+
+The testing of floating-point flags is supported only by a few
+programming languages, mainly C and C++. Traps for floating-point
+exceptions are hardly ever used in high-level language programming. Many
+programming languages have try/catch blocks for other types of
+exceptions, but not for floating-point exceptions.
+
+\subsection{Problems with the current
+methods}\label{problems-with-the-current-methods}
+
+There is no unique connection between cause and effect when a raised
+status flag is detected. A change of a flag may have undesired side
+effects elsewhere in the code. Preventing such side effects is a major
+challenge in modern compiler design where predictable and reproducible
+results are needed (see, for example,
+\href{https://discourse.llvm.org/t/rfc-yet-another-strict-fp/90798}{LLVM:
+Yet another strict FP}). A consequence of these problems is that few
+programming languages have adequate support for detecting floating-point
+exceptions.
+
+The fact that multiple instructions in a sequence of code can set the
+same flag or throw the same exception makes it difficult for the software
+to identify which instructions caused an exception, unless the status is checked
+after every instruction. This may prevent optimization by the compiler.
+Optimizing compilers often reorganize code to improve performance, but
+this would have undesired side effects when the flags can be set by
+other parts of the code. Exceptions must be handled in program order for
+the sake of reproducibility.
+
+The use of flags or traps also impedes optimization by the CPU hardware.
+Modern high-end CPUs have out-of-order execution features that let them
+execute each instruction as soon as its input operands are ready,
+regardless of program order. High-end CPUs can execute multiple
+instructions simultaneously and have hundreds of instructions in flight
+at the same time. However, out-of-order execution conflicts with current
+methods for detecting exceptions in common CPU architectures. Whenever a
+flag is read, the CPU will suspend out-of-order execution and wait for
+all preceding instructions to finish. This makes every read of the flags
+very inefficient. The trap method is no better. If traps are enabled,
+then the CPU can perform out-of-order execution only speculatively, as
+explained below. This consumes bookkeeping resources even if the actual
+traps never occur.
+
+Modern computing technology relies increasingly on parallel data
+processing to increase performance. Advanced microprocessors have vector
+registers that can be used in SIMD processing (Single Instruction
+Multiple Data) that are able to process up to 16 floating-point operations in parallel in current systems, and GPUs (Graphics Processing Units) that may be
+able to process thousands of operations in parallel.
+
+Parallel data processing does not work well with the traditional methods
+of exception detection, which were originally designed for sequential
+processors that execute only one instruction at a time in program order.
+
+An optimizing compiler can often convert a sequential algorithm to
+parallel processing, using SIMD instructions. For example, when the
+software code specifies a loop through a large array, the compiler may
+insert SIMD instructions that process eight or sixteen array elements at
+a time in a vector register. But current systems have no efficient
+solution for detecting exceptions in SIMD code. They do not tell which
+element in a vector caused an exception, and they do not reliably
+separate multiple exceptions occurring simultaneously in different
+elements of the same vector. This makes it difficult to guarantee that
+the SIMD code gives the same result as the sequential algorithm
+specified by the original software code. The parallelism has to be
+undone if an exception is detected, because instructions after the
+exception event may have to wait for the event to be handled.
+
+Additional problems are caused by branches in SIMD code. Assume, for
+example, that a loop through an array contains two branches, where some
+array elements are handled by branch A and the other elements go to
+branch B. The most common way of implementing this using SIMD
+instructions is to calculate both branches for all vector elements and
+then interleave the results from A and B so that result elements are
+picked from either A or B depending on the branch condition. Now there
+is a risk that an exception occurs in a vector element in the not-taken
+branch. This spurious exception is difficult to distinguish from a valid
+exception in a taken branch. Many compilers are unable to generate SIMD
+code containing branches for this reason if flags are used or if traps
+cannot be ruled out.
+
+GPUs have even higher levels of parallel processing. GPUs are
+increasingly used for parallel data processing, including graphics
+applications and artificial intelligence. Mainstream GPUs do not support
+the exception handling systems specified by the IEEE 754 standard
+because an exception would cause an unacceptable interruption of the
+parallel control flow. Instead, GPUs will usually generate infinity or
+NaN in case of an exception.
+
+The most logical solution to these problems is to replace the flags or
+traps with an exception detection mechanism in which status information
+follows the same data paths as normal calculation results. Information
+about possible exceptions or errors should be associated with each
+individual instruction result and propagated through subsequent
+calculations. This would allow parallel data processing, code
+reorganization by the compiler, and out-of-order execution by the CPU
+without interference between the exception statuses of independent
+calculations.
+
+Possible implementations of this principle are explained in more detail below, and advantages and problems of the possible solutions are discussed.
+
+
+\section{Terminology}\label{terminology}
+
+\begin{description}
+
+\item[Default result.]
+This is the value that is returned if an exception occurs in a
+floating-point operation and a result is delivered anyway. The default
+result produced by division by zero is ± INF. The default result
+produced by \emph{overflow} is typically ± INF. The default result
+produced by \emph{underflow} is the rounded result, typically ± zero or
+a subnormal number. The default result produced for \emph{inexact} is
+the rounded result under the specified rounding mode.
+
+\item[Exception.]
+An exception is a technical term for a software event that requires
+special handling. The IEEE 754 standard defines five types of
+exceptions: \emph{invalid operation}, \emph{divide by zero},
+\emph{overflow}, \emph{underflow}, and \emph{inexact}. An exception is
+often considered an error, but the term ``error'' is broader and
+includes other conditions, for example missing data.
+
+\item[Float16, float32, float64, float128.]
+The standardized binary floating-point formats are commonly known by
+these names. They are called binary16, binary32, binary64, and binary128
+in IEEE 754. The bfloat16 format is not defined in the current IEEE 754.
+
+\item[GPU.]
+Graphics processing unit. This is an extra processing unit that is used
+for parallel data processing in graphics, artificial intelligence, and
+other applications.
+
+\item[IEEE 754.]
+This is an international standard for floating-point computing. It
+defines how floating-point numbers are represented in computers and
+standardizes the operations and functions that can be applied. The current
+version is published in 2019. The next version is planned for 2029 or later.
+The ISO/IEC 60559 standard is identical to IEEE 754. 
+
+\item[INF.]
+This is a bit pattern defined by IEEE 754 that is used to
+represent the result of an overflow, an infinite limit, or
+a value in the extended real number system.
+
+\item[NaN.]
+Not a Number. The IEEE 754 standard includes a
+code for \emph{not a number}. This is used to represent the result of an
+invalid operation, for example 0/0, $\sqrt{- 1}$ or INF-INF.
+
+\item[Out-of-order execution.]
+Whenever the execution of an instruction is delayed because the input
+operands are not ready yet, the CPU may try to find other instructions
+later in the instruction stream that are independent of the first
+instruction so that they can be executed in the meantime. Each
+instruction may be executed as soon as its input operands are ready.
+High-end CPUs are capable of reordering hundreds of instructions in this
+way and execute up to four, six, or eight instructions simultaneously 
+per clock cycle.
+
+\item[Payload.]
+The floating-point code for NaN includes vacant bits that can be used
+for diagnostic information or any other purpose. The value stored in
+these bits is called a payload.
+
+\item[Rounding mode.]
+This is an attribute that determines how a result is rounded if the
+exact value is not representable in the current format. The most common
+rounding mode -- roundTiesToEven -- rounds the result to the nearest
+representable value, where a tie goes to the value with an even
+significand.
+
+\item[SIMD.]
+Single Instruction, Multiple Data. Some CPUs have advanced instructions
+that can operate on vector registers containing multiple data values.
+For example, an SIMD ``add'' instruction may add two vector registers,
+each containing eight floating-point numbers, and return a result in the
+form of a new vector with the eight sums.
+
+\item[Status.]
+An indication of whether exceptions or errors have occurred.
+
+\item[Subnormal.]
+A subnormal number is a very small floating-point number where the
+exponent has its minimum value and the significand has leading zeroes.
+
+\item[Trap.]
+A trap is the same as a software interrupt. It is similar to a hardware
+interrupt, except that it is activated by a software event rather than a
+hardware event. A trap will stop the normal execution of instructions
+and transfer control to an interrupt handler routine that takes care of
+the event. When the interrupt handler has finished, it may return
+control to the normal code and resume execution where it left off, or it
+may abort the program if an unrecoverable error is detected.
+
+\end{description}
+
+
+\section{Exception trapping}\label{exception-trapping}
+
+Most microprocessors with hardware for floating-point calculations have
+a feature for generating a trap when an exception such as
+\emph{overflow}, \emph{divide by zero}, etc. is detected. Exception
+trapping can be enabled or disabled for each type of exception by
+setting a global control register.
+
+Exception trapping has the following advantages:
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item It is possible to detect an exception in a try/catch block.
+\item A debugger can show exactly where the exception occurred.
+\item It is possible to get diagnostic information because the values of all
+  variables at the time of an exception are available.
+\item It is possible to design the software so that it can recover from an
+  exception.
+\end{itemize}
+
+The disadvantages of exception trapping are:
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  Exception trapping is complicated and time-consuming. It will slow
+  down program execution if it occurs often.
+\item
+  A trap without a try/catch block may cause the program to crash with a
+  cryptic system error message that is difficult to understand for the
+  end user.
+\item
+  Stack unwinding is necessary if a trap causes a function to exit
+  prematurely. The software needs to recover all variables stored on the
+  stack and call the destructors of all local objects. This
+  functionality is complicated, and it is necessary to store all
+  information needed for correct stack unwinding, even if the trap never
+  actually occurs.
+\item
+  Traps are problematic in layered software design with different
+  authors at each level. Code at one level may encapsulate a particular
+  functionality, but traps are likely to break out of the encapsulation
+  and be caught at a higher level.
+\item
+  Out-of-order execution is difficult to implement in hardware when
+  traps or interrupts are possible, because traps and interrupts are
+  required to occur in program order. All instructions have to be
+  executed speculatively until all preceding instructions that could
+  possibly cause traps have been executed and retired. The speculative
+  results have to be discarded or rolled back if an instruction earlier
+  in the original instruction order causes a trap. The cost of this
+  can be high when modern out-of-order processors can have hundreds
+  of instructions in flight at the same time. The necessary bookkeeping
+  for speculative execution requires extra hardware resources, even if
+  no traps actually occur.
+\item
+  Current CPUs will generate only a single trap if a SIMD instruction
+  generates multiple exceptions, even if the exceptions are of different
+  kinds. The number of exceptions that are detected in a program may
+  therefore depend on whether SIMD parallelism is used and on the size
+  of the vector registers. The same code compiled with different vector
+  register sizes may give different results.
+\item
+  SIMD code typically handles branches by executing both sides of a
+  branch for the entire vector and then combining the two vector results
+  by picking each element from one side or the other depending on a
+  Boolean vector representing the branch condition for each element.
+  This has the consequence that a not-taken branch can cause a spurious
+  trap. Most compilers are unable to generate SIMD code for loops that
+  contain branches for this reason when traps are enabled.
+\item
+  Compilers are generally prevented from optimizing variables across the
+  boundaries of a try/catch block.
+\item
+  Traps for floating-point exceptions are rarely supported by high-level
+  programming languages.
+\end{itemize}
+
+\section{Using status flags}\label{using-status-flags}
+
+Many programmers prefer to detect exceptions by reading a register of
+status flags rather than catching exception traps. This is simpler in
+terms of program logic, and often more efficient.
+
+Most CPUs have one status register per thread so that it can handle
+thread-level parallelism, but current designs do not support SIMD
+parallelism and out-of-order parallelism. If an exception occurs in a
+vector register, then the program has to rerun the calculations in
+sequential mode to determine which vector element caused the exception.
+This requires so much extra code complexity that it is practically never
+done.
+
+The problem with branches in SIMD code is the same as for exception
+trapping. An exception in a not-taken branch can signal a spurious
+exception in the status register. Most compilers are unable to work
+around this problem.
+
+Reading or writing a status register is problematic with out-of-order
+execution in common CPU architectures. Out-of-order execution is
+suspended every time the status register is being read. An instruction
+that reads the status flags must postpone all subsequent instructions
+and wait for all preceding floating-point instructions to retire before
+a valid value for the status register is available. This can be quite
+time-consuming when possibly hundreds of instructions are in flight in
+the CPU pipeline at the same time.
+
+The hardware required for out-of-order instruction scheduling becomes
+more complex as the number of input and output dependencies per
+instruction increases. A global status register adds an extra output
+dependency for all instructions that can generate exceptions. 
+This increases hardware complexity and power consumption.
+
+
+\subsection{Could a vector status register
+work?}\label{could-a-vector-status-register-work}
+
+Some have proposed a vector status register with one set of status bits
+for each vector element. This would facilitate error detection in SIMD
+code.
+
+However, such a solution would have many of the same drawbacks as a
+single global status register. Reading the register can prevent
+out-of-order execution and it can generate spurious exceptions from
+not-taken branches. Recording the exception status of a particular task
+requires that the status register is cleared before the task and read
+after the task. It is necessary to run one task at a time. If multiple
+tasks are running concurrently, they can still interfere with each
+other's status. Extra software instructions would be needed for
+connecting each status with each result whenever data are reorganized.
+This becomes even more complicated if the same program is compiled for
+different microprocessors with and without SIMD capabilities or with
+different vector register sizes.
+
+Another solution that has been proposed is to generate a separate status
+vector output from each SIMD instruction. This would be quite expensive
+to implement in hardware. It would also require extra software
+instructions for accumulating status vectors from a sequence of
+calculations and tracing each status through branches, loops, and
+reorganization of the data. In fact, the total number of instructions
+would be almost doubled when separate instructions are needed for the
+flow of data and the flow of status. Extra memory would also be needed
+for storing both data and status of all intermediate and final results.
+
+\subsection{The old variable named
+errno}\label{the-old-variable-named-errno}
+
+A global variable named errno was introduced early in the history of the
+C language before multithreading became common. This variable was
+replaced by a reference to a thread-local variable when threads were
+introduced. The errno pseudo-variable contains a code number indicating
+the type of the last error. This includes all types of errors, for
+example file errors, and also floating-point errors. The errno variable
+can only indicate a single error and it contains very little information
+about the error.
+
+Implementations of errno often rely on exception trapping with the same
+disadvantages as listed above. Current compilers cannot produce SIMD
+instructions for branching code that contains functions that may set
+errno (e.g. sqrt) unless the errno feature is disabled.
+
+\section{Parallel exception
+detection}\label{parallel-exception-detection}
+
+The most logical solution to the problem of exception detection in
+parallel data processing is to design a system where exception status
+information follows the same parallelism as the instructions that
+generate the exceptions and the same data paths as their results. When
+an instruction receives an input with an exception status, then it
+should attach the same status to its output so that the status
+information can propagate through a sequence of calculations to the end
+result.
+
+This principle can provide an advantage not only to parallel execution,
+but also to instructions that are reordered to improve performance. A
+further advantage is that it simplifies speculative execution after a
+branch prediction. The status information is automatically discarded
+together with the result of an incorrectly predicted branch.
+
+Parallel detection of exceptions can be achieved in various ways. The
+two most promising solutions are:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  Attach a metadata tag to each result. All data registers in the CPU
+  should have a few extra bits containing metadata about the status of
+  the register value including any exception that may have occurred
+  during the calculation of this value. The tag is set in case of an
+  exception to indicate the type of exception. Every arithmetic
+  operation should look at the metadata of all input operands and copy
+  any status information to the output operand so that the status is
+  propagated through all subsequent calculations.
+\item
+  Replace the normal result of an arithmetic operation with a NaN when
+  an exception occurs. The NaN should have a payload containing a status
+  code indicating the type of exception and possibly any additional
+  diagnostic information. NaN generation for each type of exception can
+  be enabled or disabled. For example, a division by zero will return a
+  NaN with a status payload if NaN generation for the \emph{divide by
+  zero} exception is enabled. It will return ± INF if NaN generation is
+  disabled. A mechanism for propagating NaNs through subsequent
+  calculations already exists. The IEEE 754 standard specifies that an
+  operation with a NaN input should generate a NaN output with the same
+  payload. This mechanism may need refinements as discussed in section
+  \ref{propagation-of-nans}.
+\end{enumerate}
+
+Both of these solutions have advantages and disadvantages.
+\vv
+\vv
+
+
+\textbf{Advantages of the metadata tag method}
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  This method works with all data types, including integers and
+  Booleans.
+\item
+  It preserves both the status and the default result. For the
+  \emph{inexact} exception, the rounded result and the information about
+  whether it is exact are both available.
+\end{itemize}
+\vv
+
+\textbf{Disadvantages of the metadata tag method}
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  It requires extra bits in all hardware registers. The extra storage
+  requirement can be considerable for vector registers that can hold
+  many elements of a small data type.
+\item
+  It requires extra functionality in current hardware designs to
+  propagate metadata tags through all data operations.
+\item
+  The number of metadata bits must be a compromise between the amount of
+  diagnostic information desired and the cost of having more hardware
+  bits. Only the most basic status information can be included if the
+  number of bits is limited.
+\item
+  The metadata tag is lost when storing a register value to memory. It
+  is necessary to design a new method for storing both value and
+  metadata tag, which conflicts with all standards and common practice
+  for how data are stored. It also causes problems with data alignment
+  and cache efficiency. An alternative solution is to generate a trap
+  when a value with an exception tag is stored to memory, but this would
+  defy the purpose of avoiding serial processing.
+\item
+  Checking metadata tags from software requires system-specific
+  intrinsic functions.
+\end{itemize}
+\vv
+
+\textbf{Advantages of the NaN propagation method}
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  Requires no extra storage.
+\item
+  Register storage and memory storage contain the same information. The
+  compiler can freely store data in registers or memory.
+\item
+  It relies on an existing mechanism for NaN propagation that is
+  supported by most microprocessors.
+\item
+  Subsequent arithmetic instructions will normally not generate further
+  exceptions when receiving quiet NaN inputs.
+\item
+  The payload has enough bits for storing detailed information about the
+  exception type. Except for the smallest formats, there is also space
+  for other diagnostic information, such as the code address where the
+  exception occurred.
+\item
+  The payload has enough bits for adding user-defined error codes. For
+  example, a function library can add its own application-specific
+  status codes.
+\item
+  NaNs can be checked with normal software branches in normal program
+  flow. Error handling is as simple as checking a result. There is no
+  need for try/catch blocks, traps, or a global status register.
+\item
+  SIMD branches can be handled efficiently by executing both sides of a
+  branch for the entire vector, as explained above, and then picking
+  each element from one side or the other depending on the branch
+  condition for each element. Spurious exceptions are simply ignored
+  because results from a not-taken branch are discarded. It is not
+  necessary to use predication masks for suppressing exceptions in
+  not-taken branches.
+\end{itemize}
+\vv
+
+\textbf{Disadvantages of the NaN propagation method}
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  This method does not work with integer data types.
+\item
+  The default result is lost when a NaN is generated. The status code
+  can contain information for reconstructing the default result of an
+  instruction with the \emph{invalid}, \emph{divide by zero}, and
+  \emph{overflow} exceptions. However, for the \emph{underflow} and
+  \emph{inexact} exceptions, it is necessary to execute the same
+  calculation twice, with and without NaN generation for these exceptions 
+  enabled if the default result of the
+  operation is needed in addition to information on whether it is exact.
+\item
+  When two NaNs with different status codes are combined, only one is
+  propagated.
+\item
+  It may be necessary to check for NaNs at various places in the program
+  code in order to treat exceptions gracefully.
+\item
+  A few mathematical functions are not guaranteed to propagate NaNs.
+  These are discussed in section \ref{propagation-of-nans}.
+\end{itemize}
+\vv
+
+\textbf{Flag bits versus status code}
+
+The IEEE 754 standard specifies five flag bits to indicate each of the
+five exception types. With five flag bits, it is possible to detect if
+more than one exception has occurred -- but only if they are of
+different kinds. This information has limited value if it is unknown
+where or how these exceptions occurred, which exception occurred first,
+and whether the second exception is a consequence of the first one or an
+independent event.
+
+An alternative is to define a status code for each type of exception. A
+single operation cannot generate more than one status code. There is no
+need to signal more than one exception if the status information is
+localized. If a chain of instructions has a propagating error status,
+then there is no need to generate additional exceptions.
+
+With an \emph{n}-bit status code, it is possible to distinguish between
+$2^{n}-1$ different types of exceptions. It is possible to add codes
+for additional exceptions and error conditions not defined by IEEE 754.
+With enough bits available, it is possible to add additional diagnostic
+information, for example the code address where an exception occurred.
+
+The metadata tag method may provide enough bits for storing some
+diagnostic information, but the cost of storing extra bits is
+significant if implemented in hardware. The NaN propagation method gives
+22 vacant payload bits with single precision and 51 payload bits with
+double precision. These bits can be useful for all kinds of diagnostic
+information.
+
+In the case that two NaNs with different payloads are combined, e.g.
+NaN1 + NaN2, it is recommended to propagate the one with the highest
+payload, which could indicate the most severe of the two status
+conditions. It is a disadvantage that only one status condition is
+propagated, but a system that can propagate information about multiple
+exceptions will naturally rely on one flag bit for each exception type.
+This would require an OR combination of the NaN payload bits rather than
+selection of the highest payload. An OR operation would garble any
+additional diagnostic information.
+
+\section{Experimental
+implementations}\label{experimental-implementations}
+
+The two methods of propagating exception and error information are
+illustrated by two experimental CPU designs.
+\vv
+
+\begin{samepage}
+\textbf{Metadata tag method}\\
+The metadata tag method is used in the Mill computer, which is under
+development by Mill Computing, Inc.
+(\href{https://millcomputing.com}{millcomputing.com}). \end{samepage}
+Each data register and each vector element has a metadata tag. The tag can
+indicate the five exception types, as well as missing data. The tag is
+propagated through a sequence of instructions.
+
+The Mill computer is capable of speculative memory reads. The data item
+is tagged as invalid if a speculative read fails.
+
+The Mill computer will produce a trap in case of attempts to store data
+with an error tag to memory. This may complicate parallel data storing
+and out-of-order execution.
+\vv
+
+\textbf{NaN propagation method}
+
+The NaN propagation method proposed here is implemented in an
+experimental instruction set named ForwardCom
+(\href{https://www.forwardcom.info/}{forwardcom.info}). ForwardCom is an
+open-source project where the details for detection of exceptions and
+errors are specified and documented.
+
+ForwardCom allows detection of each type of exception to be enabled or
+disabled globally or locally. If an exception occurs and NaN generation
+for this exception is enabled, then a NaN result is generated. This NaN
+has a payload containing the status code as well as additional
+diagnostic information according to the scheme described below.
+
+\section{Proposal for a status propagation
+scheme}\label{proposal-for-a-status-propagation-scheme}
+
+This is a proposal for encoding exception and error status in
+propagating NaN payloads instead of setting flags or generating traps.
+Only quiet NaNs are used. The coding scheme presented here is currently
+implemented in the ForwardCom instruction set, which is available for
+testing.
+
+The status code in the payload can distinguish between exceptions in
+greater detail than the current methods allow, and includes additional types
+of exceptions and errors. The NaN payload for binary floating-point
+formats is structured as shown in figure \ref{figure:payloadbits}:
+
+\begin{figure}[h]
+\includegraphics[width=0.8\textwidth]{./nan_code.png}
+\caption{Layout of status payload in a NaN. S = sign bit. Exponent =
+all 1s. Q = quiet bit = 1. Status = status code. Address Lo = lower 13
+bits of code address where exception occurred. User = bits for arbitrary
+use. Address Hi = remaining bits of code address. The available fields
+and their sizes depend on the floating-point precision.}
+\label{figure:payloadbits}
+\end{figure}
+
+
+The NaN payload is stored in the significand field of a standard
+floating-point format. This is the field that contains the fraction for
+a normal floating-point number. The significand field is divided into
+fields containing the quiet bit, status code, low and high parts of the
+code address where the exception occurred, and a field with optional
+user-defined diagnostic information. The availability and sizes of these
+fields depend on the precision of the floating-point format according to
+table \ref{table:table_field_bits}. Float16 and higher formats can contain the 9-bit status code.
+The float32 format can contain the lower 13 bits of the code address in
+addition to the status code. The float64 format can contain a full
+32-bit code address. The float128 format has more than enough bits to
+contain the full code address. The remaining bits may be zero. The
+bfloat16 format can contain only a 6-bit status code with limited
+information about the exception type. Formats smaller than 16 bits can
+propagate a NaN indicating that an exception has occurred, but they
+cannot contain any details about the type of exception.
+\vv
+
+\begin{longtable}{| l | c | c | c | c | c |}
+\hline
+\textbf{Precision} & \textbf{Exponent} & \textbf{Status} & \textbf{Address Lo} & \textbf{User} & \textbf{Address Hi} \\
+\hline
+\endfirsthead
+bfloat16 & 8 & 6 & 0 & 0 & 0 \\
+float16 & 5 & 9 & 0 & 0 & 0 \\
+float32 & 8 & 9 & 13 & 0 & 0 \\
+float64 & 11 & 9 & 13 & 10 & 19 \\
+float128 & 15 & 9 & 13 & 10 & $\geq$ 19 \\
+\hline
+\caption{Number of bits of each field for status codes in different
+floating-point formats. The S and Q fields always occupy one bit each.}
+\label{table:table_field_bits}
+\end{longtable}
+\vv
+
+The code address may be the physical or virtual instruction address or identifier 
+that can be used by a debugger to identify the origin of
+an exception. The code address is implementation-defined for
+software-generated status codes.
+
+Conversion of a NaN payload between different floating-point precisions
+is done by left-justifying the significand field so that the most
+significant bits are preserved. The fields of the NaN payload are
+organized according to table \ref{table:table_field_bits} in such a way 
+that as much information as possible is preserved when a NaN is converted to a different precision.
+
+The scheme defined above applies to binary floating-point formats only.
+The less common decimal floating-point formats behave differently. See
+section \ref{conversion-between-different-precisions} for
+details.
+
+The proposed status codes are listed in table \ref{table:table_status_codes}:
+\vv
+
+\begin{longtable}{|l|l|l|l|} \hline
+\textbf{Exception or error} & \textbf{Status code} & \textbf{Default result} & \textbf{Control bit} \\
+\hline
+\endhead
+data not initialized & 111111 111 & NaN & \\
+data not available & 111111 110 & NaN & \\
+data not accessible & 111111 101 & NaN & \\
+data missing, any reason & 111111 000 & NaN & \\
+& & & \\
+user-defined high priority codes & 111110 xxx & & \\
+& & & \\
+divide by zero, negative & 111101 111 & - INF & div Z \\
+divide by zero, positive & 111101 110 & + INF & div Z \\
+logarithm of zero & 111101 101 & - INF & div Z \\
+other singularities, negative & 111101 011 & - INF & div Z \\
+other singularities, positive & 111101 010 & + INF & div Z \\
+other singularities, unknown sign & 111101 000 & ± INF & div Z \\
+& & & \\
+division overflow, negative & 111100 111 & - INF & overflow \\
+division overflow, positive & 111100 110 & + INF & overflow \\
+multiplication overflow, negative & 111100 101 & - INF & overflow \\
+multiplication overflow, positive & 111100 100 & + INF & overflow \\
+add/sub overflow, negative & 111100 011 & - INF & overflow \\
+add/sub overflow, positive & 111100 010 & + INF & overflow \\
+overflow, any & 111100 000 & ± INF & overflow \\
+& & & \\
+conversion overflow, negative & 111011 111 & - INF & overflow \\
+conversion overflow, positive & 111011 110 & + INF & overflow \\
+other overflow, negative & 111011 101 & - INF & overflow \\
+other overflow, positive & 111011 100 & + INF & overflow \\
+overflow to min. finite value & 111011 011 & - max\_float & overflow \\
+overflow to max. finite value & 111011 010 & + max\_float & overflow \\
+overflow, any of the above & 111011 000 & ± INF, ± max\_float &
+overflow \\
+& & & \\
+INF / INF invalid & 111010 111 & NaN & invalid \\
+0 / 0 invalid & 111010 110 & NaN & invalid \\
+0 * INF invalid & 111010 101 & NaN & invalid \\
+INF - INF invalid & 111010 100 & NaN & invalid \\
+invalid, any & 111010 000 & NaN & invalid \\
+& & & \\
+sqrt of negative & 111001 111 & NaN & invalid \\
+log of negative & 111001 110 & NaN & invalid \\
+pow invalid & 111001 101 & NaN & invalid \\
+modulo or remainder invalid & 111001 100 & NaN & invalid \\
+asin/acos invalid & 111001 011 & NaN & invalid \\
+acosh/atanh invalid & 111001 010 & NaN & invalid \\
+& & & \\
+division by INF & 111000 111 & ± 0 & infinity loss \\
+exp(-INF) & 111000 110 & 0 & infinity loss \\
+pow, compound & 111000 101 & ± 0, 1 & infinity loss \\
+rsqrt, root & 111000 100 & 0 & infinity loss \\
+atan, tanh, etc. & 111000 011 & $\pm \pi/2$, $\pm 1$ & infinity loss \\
+minimum, maximum & 111000 010 & input operand & infinity loss \\
+unspecified loss of INF & 111000 000 & & infinity loss \\
+& & & \\
+underflow to 0, negative & 110111 111 & - 0 & underflow \\
+underflow to 0, positive & 110111 110 & + 0 & underflow \\
+abrupt underflow, negative & 110111 101 & - 0 & underflow \\
+abrupt underflow, positive & 110111 100 & + 0 & underflow \\
+underflow to tiny, negative & 110111 011 & rounded result & underflow \\
+underflow to tiny, positive & 110111 010 & rounded result & underflow \\
+underflow, any & 110111 000 & rounded result & underflow \\
+& & & \\
+inexact, round up & 110110 111 & rounded result & inexact \\
+inexact, round down & 110110 110 & rounded result & inexact \\
+inexact, round up by $ \leq \tfrac{1}{2} $ ULP & 110110 101 & rounded result & inexact \\
+inexact, round down by $ \leq \tfrac{1}{2} $ ULP & 110110 100 & rounded result &
+inexact \\
+inexact underflow, round up & 110110 011 & tiny rounded result &
+inexact \\
+inexact underflow, round down & 110110 010 & tiny rounded result &
+inexact \\
+inexact, any & 110110 000 & rounded result & inexact \\
+& & & \\
+other standard math functions & 110101 xxx & NaN & invalid \\
+other library functions & 110010 xxx & NaN & invalid \\
+other functions & 110001 xxx & NaN & invalid \\
+application-specific errors & 01xxxx xxx & NaN & \\
+user-defined low priority codes and legacy codes & 00xxxx xxx & NaN & \\
+\hline
+\caption{Exception and error types and subtypes, binary status codes in NaN payloads,
+default result, and activating control bit. The status codes are ordered
+by decreasing priority. The first six bits of the status code indicate
+an exception or error type. The last three bits indicate subtypes, which
+are present in float16 and higher formats. Status codes with a control
+bit are typically generated by hardware when the corresponding exception
+occurs, while codes without a control bit are software generated.}
+\label{table:table_status_codes}
+\end{longtable}
+\vv
+
+
+The generation of a NaN result for each of the exception types defined
+in table \ref{table:table_status_codes} can be enabled with the respective control bit. The control bit can be cleared if the default result is desired rather than a NaN code. The \emph{invalid} exception will generate a NaN with a status
+payload if enabled, or a zero payload if disabled.
+
+The 9-bit status code contains more detailed information than the
+traditional status flags, including a distinction between different
+possible causes of an exception. In many cases, it is possible to
+reconstruct the default value from the status code. For example, it is
+possible to distinguish between + INF and - INF resulting from division
+by zero. This distinction is not possible in the smaller 6-bit status
+code contained in the bfloat16 format.
+
+The coding scheme cannot generate more than one status code in cases
+where more than one status flag would be set. The IEEE 754 standard
+specifies that \emph{overflow} and \emph{underflow} exceptions can set
+the \emph{inexact} flag as well as the \emph{overflow} or
+\emph{underflow} flag. \emph{Overflow} and \emph{underflow} take
+precedence over \emph{inexact}. This means that \emph{overflow}
+generates a status code for \emph{overflow} if the \emph{overflow}
+feature is enabled and \emph{underflow} generates a status code for
+\emph{underflow} if the \emph{underflow} feature is enabled.
+\emph{Overflow} and \emph{underflow} exceptions can generate a status
+code for \emph{inexact} only if the \emph{inexact} feature is enabled
+and the \emph{overflow}/\emph{underflow} feature is disabled.
+
+An underflow to an exact value (subnormal or zero) would not raise any
+flag under default exception handling, according to IEEE 754.
+Consequently, an underflow to an exact value will always return the
+value rather than a NaN code. \emph{Abrupt underflow} can occur if
+subnormal values are disabled so that a would-be subnormal result
+becomes zero.
+
+Overflow produces ± INF as the default result for to-nearest rounding
+modes such as roundTiesToEven. Certain less common rounding modes, such
+as roundTowardZero, may produce ± max\_float rather than ± INF as the
+default result for overflow. The constant max\_float here indicates the
+maximum finite value for the specified format. The distinction between
+overflow to max\_float and to INF is an optional feature to facilitate
+reconstruction of the default result of the overflowing instruction from
+the payload for the specified format. This feature is not strictly
+necessary for reconstructing the default result if the rounding mode is
+known. The status codes for overflow to ± max\_float do not distinguish
+between different causes of overflow. The overflow to max\_float feature
+may be omitted if the priority is to distinguish between different
+causes of \emph{overflow}. If this feature is omitted, then the default
+result for \emph{overflow} depends on the rounding mode.
+
+
+\subsection{Uses of exception handling}\label{Uses-of-exception-handling}
+Exception handling is used for multiple purposes. The exceptions
+\emph{invalid}, \emph{divide by zero}, and \emph{overflow} are typically
+used for detecting errors. Detection of \emph{underflow} or
+\emph{inexact} indicates that the result is inexact, but not seriously
+wrong. NaN generation for \emph{underflow} and \emph{inexact} will
+typically be turned off in normal calculations and used only when it is
+desired to know whether a result is exact. If the rounded result is
+needed and it is also desired to know whether it is exact, then it is
+necessary to do the same calculation twice, with and without NaN generation 
+for these exceptions enabled. An alternative way of determining whether a 
+result is exact is to execute the same instruction twice with rounding up 
+and rounding down.
+
+Additional status codes may be added for other causes of data
+unavailability, including reading from an illegal or wrong address,
+network failure, missing access rights, failed data generation, etc.
+Additional codes may also be added for problems and errors including,
+but not limited to, numerical problems in specific functions or
+algorithms such as variables out of range, singularities, indeterminacy,
+poor convergence, loss of precision, etc.
+
+Exception types and other error types differ by the way they are
+generated. Exception status codes are generated when an arithmetic
+operation signals an exception. The NaN status code represents the
+exception signal. These status codes are mostly generated by hardware. Error codes
+are mostly generated by software or inserted by the user. User-defined
+status codes are not limited to error reporting; they can be used for
+any purpose that requires information to propagate, for
+example special values that need special treatment.
+
+The generation of exception codes can be enabled or disabled by control
+bits. There is a control bit for each major exception type, listed in
+table \ref{table:table_status_codes}. Control bits for subtypes may be added.
+
+Error types other than those defined as exceptions are generated by
+explicitly putting the status code into the payload. They have no
+hardware control bit.
+
+The NaN and its payload are propagated through subsequent instructions.
+The type of exception or error may be indicated when debugging or when
+printing out a NaN result.
+
+If two NaNs with different payloads are combined, for example in an
+operation like\\
+NaN1 + NaN2, then the NaN with the highest payload should be propagated.
+This will prioritize the most serious errors and exceptions and also
+ensure that operations that are mathematically commutative remain
+commutative for NaN inputs, as discussed in section
+\ref{combining-two-nans}.
+
+\subsection{New status types}\label{new-status-types}
+
+The NaN payload has ample space for specifying additional types of
+errors and other status conditions, including user-defined types.
+
+The current proposal includes several new status types: \emph{data not
+initialized}, \emph{data not available}, \emph{data not accessible}, and
+\emph{infinity loss}.
+
+The \emph{data not initialized} status code is intended to cover errors
+where software reads a variable without properly initializing it. This
+method can be used by filling an unused or uninitialized memory area
+with all bits set to 1. If such data is accidentally read as a standard
+binary floating-point format, then it will become a NaN with the status
+code for \emph{data not initialized}. This will work regardless of
+precision and alignment. This mechanism is intended to replace signaling
+NaNs for detecting uninitialized data.
+
+The \emph{data not available} status code can be used when a data source
+fails to deliver a value, for example if a physical measurement fails.
+
+The \emph{data not accessible} status code can be used if data cannot be
+retrieved because of an invalid memory address, insufficient access
+rights, or network malfunction.
+
+\subsection{Infinity loss}\label{infinity-loss}
+
+The IEEE 754 standard defines representations for \textpm INF. 
+INF propagates through subsequent calculations in
+most cases so that the output is INF if the input is INF. For example,
+INF~*~0.5~=~INF. However, there are cases where an INF input does not
+generate an INF output. The most common case is division by INF. A
+finite number divided by INF will give zero. There are also certain
+mathematical functions that return a finite number when the input is
+INF, for example exp(-INF) = 0.
+
+An optional new status type named \emph{infinity loss} is proposed to
+facilitate the propagation of INF through a sequence of calculations.
+When the \emph{infinity loss} option is enabled, it will generate a NaN
+in cases where an INF input would generate a finite result. For example,
+division by INF will generate zero when \emph{infinity loss} is
+disabled, but NaN when \emph{infinity loss} is enabled. This NaN
+contains a status code indicating the \emph{infinity loss} condition.
+
+This gives the user a choice between two different ways of tracking
+\emph{overflow} and \emph{divide by zero}:
+
+\begin{enumerate}
+\def\labelenumi{\arabic{enumi}.}
+\item
+  Enable NaN generation for \emph{overflow} and \emph{divide by zero}
+  exceptions. The result will show as a NaN with a status code if any 
+  of these exceptions has occurred during a series of calculations. 
+  This method makes it possible to distinguish between overflow, division 
+  by zero, and algebraic use of INF.
+\item
+  Enable the \emph{infinity loss} option and disable NaN generation for
+  the \emph{overflow} and \emph{divide by zero} exceptions. Set a
+  rounding mode that rounds to nearest. The result will show as INF if
+  \emph{overflow} or \emph{divide by zero} has occurred during a series
+  of calculations. In situations where the INF would not propagate, such
+  as division by INF, the result will be a NaN instead. This method
+  cannot distinguish between \emph{overflow} and \emph{divide by zero},
+  and it cannot show diagnostic information about the place where the
+  INF was generated.
+\end{enumerate}
+
+The second method can be used when it is desired to stay close to legacy
+behavior or when infinity arithmetic is used purposefully. It may also
+be useful where INF has an application-specific use.
+
+The \emph{infinity loss} status is intended for NaN propagation only. It
+is listed as an exception in table \ref{table:table_status_codes}, but it need not be supported for
+legacy exception-handling methods, such as traps or flags.
+
+The \emph{infinity loss} status will be signaled when a function has a
+finite asymptote for an argument going towards ± infinity. This
+includes:
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  division of a finite number by INF
+\item
+  exp(-INF)
+\item
+  pow(a, INF) where \textbar a\textbar{} \textless{} 1
+\item
+  pow(a, -INF) where \textbar a\textbar{} \textgreater{} 1
+\item
+  pow(±1, ±INF)
+\item
+  rsqrt(INF)
+\item
+  rootn(INF, a) where a \textless{} 0
+\item
+  atan(±INF)
+\item
+  tanh(±INF)
+\item
+  compound(INF, a) where a \textless{} 0
+\item
+  minimum(a, INF) where a is finite
+\item
+  maximum(a, -INF) where a is finite
+\end{itemize}
+
+Comparison operations are not affected by this option. INF is considered
+bigger than any finite number, and -INF is considered smaller than any
+finite number. This means that minimum and maximum functions will not
+activate the \emph{infinity loss} status if they are implemented
+using comparisons and branches, for example \texttt{~min(a,b) = a \textless{} b ?
+a : b.} Instead, the programmer can rely on the standard minimum and
+maximum functions, defined by IEEE 754-2019, to detect \emph{infinity
+loss}.
+
+The \emph{infinity loss} feature does not apply to the copySign
+function, which just copies the sign bit from one operand to another.
+
+\subsection{NaN loss}\label{nan-loss}
+
+A similar feature for preventing situations where NaNs would not
+propagate is proposed. There are a few unfortunate cases where IEEE 754
+specifies that NaNs do not propagate, as explained in section
+\ref{propagation-of-nans}. These cases are:
+
+\begin{itemize}
+\setlength\itemsep{0em}
+\item
+  pow(NaN, 0)
+\item
+  pown(NaN, 0)
+\item
+  pow(1, NaN)
+\item
+  hypot(INF, NaN)
+\item
+  compound(NaN, 0)
+\end{itemize}
+
+The \emph{NaN loss} option is intended to remedy these flaws and make
+NaN propagation more reliable. When the \emph{NaN loss} option is
+enabled, the result will be a NaN in the above cases. This option makes
+it possible to ensure that NaN inputs are propagated through all
+functions that have a floating-point output, except sign bit operations,
+payload operations, and certain implementations of min and max,
+discussed in section \ref{min-and-max-functions}. The
+\emph{NaN loss} option takes precedence over \emph{infinity loss}. The
+legacy behavior is retained if the \emph{NaN loss} option is disabled.
+
+There is no need for a special status code for the \emph{NaN loss}
+option because the status code of the input NaN can simply be
+propagated. Therefore, this option has no entry in table \ref{table:table_status_codes}.
+
+The \emph{NaN loss} option may be enabled explicitly, or the
+implementation may enable it automatically when any other NaN
+propagation feature is enabled.
+
+\subsection{Other uses of NaNs}\label{other-uses-of-nans}
+
+NaNs are traditionally used as results of invalid operations. They are
+generated by hardware as quiet NaNs, usually with a payload of zero.
+
+The statistical software system named R uses a NaN payload to
+distinguish between invalid values and data not available. The payload
+is zero for invalid values and 1954 for data not available. 1954 is an
+arbitrarily chosen value. Other statistical systems apparently do not
+use NaNs for indicating data not available.
+
+These uses of NaNs will not interfere with the propagation of exception
+and error information in NaN payloads according to the scheme listed
+above.
+
+Programming languages with dynamic typing of variables, such as
+JavaScript, often use NaNs with specific payloads for representing data
+that are not numeric or not floating-point, for example Booleans or text
+strings. This method is called NaN boxing. The coding of NaN boxes
+differs among languages and is not standardized. Typically, the payload
+contains a tag indicating the type of object, followed by a value or a
+pointer to the object. Some systems store additional information in the
+sign bit of a NaN box. The sign bit is not part of the payload and has
+no meaning in other uses of NaN.
+
+The payload in NaN boxes may interfere with the status codes specified
+here if both can appear in the same context. Some current
+implementations use quiet NaNs for NaN boxing. Future implementations
+should preferably use signaling NaNs for NaN boxing to ensure that they
+are distinguished from propagating status codes, which always use quiet
+NaNs. This requires that NaN boxes are detected immediately rather than
+propagating.
+
+\section{Propagation of NaNs}\label{propagation-of-nans}
+
+Status information stored in NaN payloads will propagate through
+subsequent calculations in most cases. This makes it easier to trace the
+consequences of an error. Even unexpected errors may be detected as NaNs
+in the end results. However, the programmer should be aware of
+situations where NaNs do not propagate. In particular, an error may go
+undetected if the value is not used in the end result.
+
+This section discusses possible obstacles to reliable propagation of
+status information in NaN payloads. This includes certain functions and
+operations that are not guaranteed to propagate NaNs.
+
+\subsection{Min and max functions}\label{min-and-max-functions}
+
+The 2008 version of the IEEE 754 standard defines the functions minNum
+and maxNum giving the minimum and maximum of two inputs, respectively.
+These functions do not give a NaN output if one of the inputs is quiet NaN and
+the other is not a NaN. A revision of the IEEE 754 standard in 2019 has
+fixed this problem by defining additional functions named minimum and
+maximum that perform the same operations but propagate NaN inputs.
+
+The actual implementations of min and max in many programs differ from
+both of these standards. A common way of defining min and max in a
+high-level language is:
+\vv
+
+\noindent \texttt{\indent min(a, b) = a \textless{} b ? a : b; max(a, b) = b \textless{} a ? a :
+b;}
+\vv
+
+Comparisons involving a NaN return false, which gives:
+\vv
+
+\texttt{min(NaN, 1) = 1; min(1, NaN) = NaN;\\
+\indent max(NaN, 1) = 1; max(1, NaN) = NaN;}
+\vv
+
+Software programmers should be aware of this and use the proper minimum
+and maximum functions when NaN propagation is desired.
+
+\subsection{Power functions}\label{power-functions}
+
+The pow function fails to propagate a quiet NaN in the two special cases
+pow(NaN,0) = 1 and pow(1,NaN) = 1. The IEEE 754 standard also defines
+two additional versions of the power function. The function powr is
+defined mathematically as powr(x,y) = exp(y*log(x)). The powr function
+is certain to propagate NaNs, and it makes no special case for integer
+y. Another function, pown, is defined only for integer y.
+
+Few function libraries implement the powr function, and few programmers
+have found it useful. It is inconvenient for programmers to use two
+different functions depending on whether the exponent is known to be an
+integer. The three functions differ in the following ways, according to
+the IEEE 754-2019 standard.
+\vv
+
+\begin{longtable}{| l | l | l | l |}
+\hline
+\textbf{x, y} & \textbf{pow(x,y)} & \textbf{powr(x,y)} & \textbf{pown(x,y)} \\
+\hline
+\endhead
+0, 0 & 1 & NaN & 1 \\
+NaN, 0 & 1 & NaN & 1 \\
+1, NaN & 1 & NaN & not possible \\
+negative, integer & x\textsuperscript{y} & NaN & x\textsuperscript{y} \\
+finite negative, finite non-int & NaN & NaN & not possible \\
+INF, 0 & 1 & NaN & 1 \\
+1, INF & 1 & NaN & not possible \\
+\hline
+\caption{Results of problematic cases for power functions according to
+IEEE 754.}
+\label{pow_special_cases}
+\end{longtable}
+
+
+The less common functions ``hypot'' and ``compound'' have similar
+problems.
+
+The \emph{NaN loss} option described in section \ref{nan-loss}
+is intended to ensure that NaNs propagate through these functions.
+
+\subsection{Conversion to integer or
+Boolean}\label{conversion-to-integer-or-boolean}
+
+When a floating-point variable containing a NaN is converted to an
+integer, the result depends on the platform. Some platforms return
+INT\_MIN or zero and some throw an exception. C and C++ treat this as
+undefined behavior, which means that the compiler may optimize it away.
+It may be necessary to check a variable for NaN before converting it to
+an integer.
+
+Conversion of a NaN to Boolean has similar problems. Some programming
+languages return true, some return false, and some treat it as an error.
+
+\subsection{Comparison operations involving
+NaN}\label{comparison-operations-involving-nan}
+
+All numerical comparison operations with a NaN input will be evaluated as
+``unordered'' according to IEEE 754. The operators \textgreater,
+\textgreater=, ==, \textless, \textless= will all evaluate as false if
+one or both operands are NaN. The != operator evaluates as true if one
+or both operands are NaN. A NaN will compare unequal to itself.
+
+The programmer may need to decide which branch to take for a NaN input.
+For a comparison to be evaluated as true in case of NaN inputs, it is
+convenient to negate the opposite condition. This is illustrated by the
+following two code examples (C):
+
+\begin{lstlisting}[style=CStyle]
+float a, b;
+if (a > b) {
+    do_if_bigger();
+}
+else {
+    do_if_less_than_or_equal(); // goes here if a or b is NaN
+}
+\end{lstlisting}
+
+
+The next example will do the same, except for NaN inputs:
+
+\begin{lstlisting}[style=CStyle]
+float a, b;
+if (!(a <= b)) {
+    do_if_bigger(); // goes here if a or b is NaN
+}
+else {
+    do_if_less_than_or_equal();
+}
+\end{lstlisting}
+
+There is usually no performance cost to negating a condition because
+most processors have hardware instructions for all types of comparisons
+including negated comparisons and ``unordered'' comparisons, which
+evaluate as true for NaN inputs.
+
+A comparison operation does not propagate NaN operands. To avoid loss of
+NaN status, the programmer may need to take special precautions to
+preserve any information contained in NaN operands. 
+
+The IEEE 754 floating-point standard has some rather confusing rules for
+detecting NaNs in comparisons. The standard specifies two kinds of
+comparison operations: quiet and signaling. Signaling comparisons will
+raise the exception \emph{invalid} if one or both operands are NaN,
+while the quiet comparison operations raise no exception for quiet NaNs.
+The high-level language operators \textless, \textless=, \textgreater,
+\textgreater= generate signaling comparisons, while the operators == and
+!= generate quiet comparisons according to the standard. Few programmers
+are aware of this distinction or rely on it. The high-level language may
+or may not provide ways of circumventing this difference. It would be
+more convenient to have a separate exception type for this purpose
+rather than the general \emph{invalid} exception. This would allow the
+programmer to enable or disable exception trapping for all comparison
+operations. 
+Systems that use exception trapping should preferably detect an error
+when a NaN is generated rather than when it disappears.
+
+If an application does not use exception trapping, it may be necessary
+to check the operands for NaN before a comparison in order to preserve
+the diagnostic information. A simple way to check for NaN is 
+\texttt{if~(a~!=~a)}. This condition will be true only if a is NaN. 
+It may be convenient to implement a hardware instruction that checks both operands for NaN and then jumps to an exception-handling branch if at least one operand
+is NaN.
+
+\subsection{Conversion between different precisions}\label{conversion-between-different-precisions}
+
+The conversion of NaN payloads between different precisions has to be
+considered. This behavior is currently undocumented, and it differs between binary and decimal formats.
+Experiments show the following behavior, which is consistent across all
+tested platforms that support NaN payloads:
+
+\textbf{Binary floating-point formats:} The most significant bits are
+preserved on narrowing conversions. No rounding occurs. The bits are
+left-justified and padded with trailing zeroes on widening conversions.
+
+\textbf{Binary Integer Decimal (BID) formats:} The most significant
+decimal digits of a NaN payload are preserved when converted to a lower
+precision. The decimal digits are left-justified and padded with
+trailing zeroes on widening conversions.
+
+\textbf{Densely Packed Decimal (DPD) formats:} The least significant
+decimal digits of a NaN payload are preserved when converted to a lower
+precision. The decimal digits are right-justified and padded with
+leading zeroes on widening conversions. This applies to both hardware
+and software implementations.
+\vv
+
+The coding scheme defined in section
+\ref{proposal-for-a-status-propagation-scheme} is based on the
+binary floating-point formats, which are by far the most common. This
+coding scheme places the status code in the most significant payload
+bits to ensure that it is preserved when the NaN is converted to a
+different precision.
+
+The coding scheme may be adapted to decimal floating-point formats by
+storing the status information in the three most significant decimal
+digits of the payload in the BID format and the three least significant
+decimal digits in the DPD format. This will ensure that the most
+important status information is preserved during conversions between
+different precisions. If conversion between BID and DPD is possible,
+then it may be useful to store the status information at both the high
+and low ends of the payload. Implementations may place any additional
+diagnostic information in the remaining digits. Conversion of NaN
+payloads between binary and decimal formats is not standardized, and the
+payload may be lost.
+
+A forthcoming update of the IEEE 754 standard is planned to specify
+these conversion rules for binary floating-point formats, but not for
+decimal formats.
+
+\subsection{Combining two NaNs}\label{combining-two-nans}
+
+The IEEE 754-2019 standard recommends that if two NaNs with different payloads are combined, then the result should be a NaN with the payload of one of the two inputs, but the current standard does not specify which one. Most
+microprocessors simply return the first of the two NaNs. This has the
+unfortunate consequence that the expressions A+B and B+A give different
+results if A and B are NaNs with different payloads. A forthcoming
+revision of the standard offers a solution to this problem by
+recommending that the largest payload should be propagated when quiet
+NaNs are combined. A few microprocessors already do this. Returning the
+largest payload will prioritize the status codes with the largest
+values, regardless of the precision. Table
+\ref{table:table_status_codes} is organized to give the most important
+status codes higher priority. If two NaNs with the same status code are
+combined, then the one with the largest value in the remaining payload
+bits should be returned. If the two NaNs have different precisions, then
+the lower-precision payload should be converted to the higher precision
+before comparison. The sign bit may be ignored or set to zero. The sign bit 
+and the quiet bit are not considered parts of the payload.
+
+\section{Can status propagation be implemented in current
+platforms?}\label{can-status-propagation-be-implemented-in-current-platforms}
+
+The metadata tag system would be very difficult to implement in current
+computing platforms. First of all, data registers and vector registers
+would have to be extended with additional tag bits. All arithmetic
+operations would have to be modified so that they can generate and
+propagate these tag bits. This may be useful in hardware-only systems,
+but difficult to implement in software systems.
+
+The biggest problem is how to store data in memory when metadata tags
+are included. Data stored in memory are usually aligned, relying on the
+fact that all data types have power-of-two sizes. 
+The combined size of the data and tag is not a power of two unless unused bits are
+added to round the total size up to twice the original size. This means
+that the memory use would be doubled if data and tags are stored
+together. Compilers would require substantial modifications to
+accommodate such a layout.
+
+Much existing software relies on the assumption that data have specific
+sizes when calculating data addresses. This assumption fails if metadata
+tags are added to all data elements. This means that a metadata tag
+system will require a data layout that is incompatible with legacy software.
+
+It is more realistic to implement the NaN propagation method in current
+systems. NaN payloads were originally introduced for the purpose of
+carrying diagnostic information. They are rarely used for this purpose
+today, but the proposed method would make use of this largely dormant
+functionality. The propagation of NaNs and their payloads is specified by the
+IEEE 754 standard and is already supported by most CPU architectures.
+
+What is needed to implement the NaN propagation method is a set of
+control bits to enable NaN generation for each kind of exception.
+Floating-point arithmetic instructions must be able to generate a NaN
+with a status payload when an exception occurs and NaN generation for
+that exception is enabled.
+
+It can be useful to make debuggers display the status code when
+encountering a NaN. Common print functions may also show the name of the
+exception or error type when printing out a NaN.
+
+The propagation of NaNs in current systems is not perfect. It has some
+minor flaws that should be fixed if NaN payloads are used for the
+purposes described here, or for any other diagnostic purpose. These
+flaws and possible corrections are discussed in 
+section \ref{propagation-of-nans} above.
+
+A system for indicating floating-point exceptions in NaN payloads rather
+than flags could be implemented in existing computer systems with the
+modifications discussed here. To detect a particular exception, the
+programmer can enable NaN generation for this exception and check the
+end result for NaN instead of reading a status flag. It is necessary to
+turn off any compiler optimization options that assume all operands are
+finite.
+
+\section{Conclusion}\label{conclusion}
+
+The standard methods for detecting floating-point exceptions or errors
+rely on exception trapping or status flags. These methods for detecting
+floating-point exceptions were designed long before parallel execution,
+out-of-order execution, and other optimization methods became common. A
+fundamental problem with these methods is that they do not directly
+associate a detected exception with the individual instruction that
+caused it. An exception in one instruction can interfere with exception
+detection in other independent instructions. This makes code
+optimization difficult, especially when it would be advantageous to
+execute operations in parallel or in a different order than specified in
+the original code. Therefore, any code that involves detection of
+floating-point exceptions may have suboptimal performance, even in
+situations where exceptions never actually occur. Modern compilers are
+able to convert code with sequential loops into SIMD code, but most
+compilers can do this only when exception handling is disabled. SIMD
+code can become unreliable or inconsistent if the algorithm relies on
+traditional ways of detecting exceptions. Similar problems can occur
+when operations are reorganized or reordered by an optimizing compiler.
+
+A more efficient and consistent system is possible if exception status
+follows the data flow of each calculation result, regardless of whether
+calculations are reordered or performed in parallel.
+If an exception result is used in subsequent calculations, then the
+status information should propagate through these calculations to the
+end result. This makes it possible to check for exceptions in the end
+result without checking status after each calculation step.
+
+This principle can be implemented either by using metadata tags or by
+propagating status information in NaN payloads. The metadata tag method
+has a problem if tagged data are saved to memory, while the NaN
+propagation method needs no extra storage. A propagating NaN can contain
+a payload with diagnostic information about the type of exception or
+error and possibly also the code address where it occurred. The
+mechanism for propagating NaNs and their payloads is already in place
+and is supported by most microprocessors.
+
+A detailed coding scheme for storing exception and error status in NaN
+payloads is proposed in table \ref{table:table_status_codes}. This
+scheme may serve as a guiding example for implementation of status
+propagation on any computing platform. Development of a de facto or
+formal standard for such a coding scheme would be beneficial, but this
+is left to future decisions. The present scheme may serve as a starting
+point for such a development.
+
+Current plans for a future revision of the IEEE 754 floating-point
+standard include an attribute named substituteNaN that allows exception
+status to be represented in NaN payloads as an alternative to
+traditional exception-handling methods. Refinements of the NaN payload
+propagation rules, as discussed here, are also planned.
+
+\end{document}
